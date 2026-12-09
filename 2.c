@@ -1,22 +1,22 @@
 #include "stm32f10x.h"
 
-/* RGB LED + buzzer with two keys (STM32F10x)
+/* RGB LED + buzzer with two keys (STM32F103VET6, Wildfire ZhinanZhe)
  *
- * K1 (PC13): press once to start the 7-step flashing sequence,
- *            press again to turn all LEDs off and stop the sequence.
- * K2 (PA0) : press once to enable the buzzer,
- *            press again to mute it.
+ * KEY1 (PA0) : press once to start the 7-step flashing sequence,
+ *              press again to turn all LEDs off and stop the sequence.
+ * KEY2 (PC13): press once to enable the buzzer, press again to mute it.
  *
  * Flashing order (unchanged):
  *   R, G, B -> R+G, G+B, B+R -> R+G+B (white)
  * Each step: on 200 ms, off 150 ms; white step stays on 1000 ms.
  *
- * Pin assignment (common-cathode RGB LED):
- *   Buzzer : PA8
- *   Red    : PB0
- *   Green  : PB1
- *   Blue   : PB5
- * For a common-anode RGB LED, invert the set/reset logic in LED_SetColor().
+ * Verified against 野火_指南者原理图_2020-05-06:
+ *   Buzzer : PA8, active HIGH (NPN Q4, BEEP1)
+ *   LED_R  : PB0, active LOW  (common-anode RGB LED, common pin to 3V3)
+ *   LED_G  : PB1, active LOW
+ *   LED_B  : PB5, active LOW
+ *   KEY1   : PA0, active HIGH (4.7K pull-down, switch to 3V3)
+ *   KEY2   : PC13, active HIGH (4.7K pull-down, switch to 3V3)
  */
 
 #define BEEP_PIN  GPIO_Pin_8
@@ -28,10 +28,10 @@
 #define B_PIN     GPIO_Pin_5
 #define B_PORT    GPIOB
 
-#define K1_PIN    GPIO_Pin_13
-#define K1_PORT   GPIOC
-#define K2_PIN    GPIO_Pin_0
-#define K2_PORT   GPIOA
+#define K1_PIN    GPIO_Pin_0
+#define K1_PORT   GPIOA
+#define K2_PIN    GPIO_Pin_13
+#define K2_PORT   GPIOC
 
 typedef struct
 {
@@ -42,8 +42,9 @@ typedef struct
     uint8_t cnt;
 } Key_TypeDef;
 
-static Key_TypeDef K1 = {GPIOC, GPIO_Pin_13, 1, 1, 0};
-static Key_TypeDef K2 = {GPIOA, GPIO_Pin_0,  1, 1, 0};
+/* Keys are active HIGH: idle = 0, pressed = 1 */
+static Key_TypeDef K1 = {GPIOA, GPIO_Pin_0,  0, 0, 0};
+static Key_TypeDef K2 = {GPIOC, GPIO_Pin_13, 0, 0, 0};
 
 /* Red, Green, Blue, Yellow, Cyan, Magenta, White */
 static const uint8_t ColorTable[7][3] =
@@ -57,8 +58,8 @@ static const uint8_t ColorTable[7][3] =
     {1, 1, 1}
 };
 
-static uint8_t g_led_on   = 0;   /* K1 state: sequence running or not */
-static uint8_t g_beep_on  = 0;   /* K2 state: buzzer enabled or not  */
+static uint8_t g_led_on   = 0;   /* KEY1 state: sequence running or not */
+static uint8_t g_beep_on  = 0;   /* KEY2 state: buzzer enabled or not  */
 static uint8_t g_output_on = 0;  /* LED/buzzer currently driven on   */
 static uint8_t g_step     = 0;
 static uint8_t g_phase    = 0;   /* 0=on 200ms, 1=off 150ms, 2=white hold 1000ms */
@@ -71,11 +72,12 @@ void Delay_ms(uint32_t ms)
         for (j = 7200; j > 0; j--);
 }
 
+/* Common-anode RGB LED: LOW lights the channel, HIGH turns it off */
 void LED_SetColor(uint8_t r, uint8_t g, uint8_t b)
 {
-    if (r) GPIO_SetBits(R_PORT, R_PIN); else GPIO_ResetBits(R_PORT, R_PIN);
-    if (g) GPIO_SetBits(G_PORT, G_PIN); else GPIO_ResetBits(G_PORT, G_PIN);
-    if (b) GPIO_SetBits(B_PORT, B_PIN); else GPIO_ResetBits(B_PORT, B_PIN);
+    if (r) GPIO_ResetBits(R_PORT, R_PIN); else GPIO_SetBits(R_PORT, R_PIN);
+    if (g) GPIO_ResetBits(G_PORT, G_PIN); else GPIO_SetBits(G_PORT, G_PIN);
+    if (b) GPIO_ResetBits(B_PORT, B_PIN); else GPIO_SetBits(B_PORT, B_PIN);
 }
 
 /* Turn the current LED color and (optionally) the buzzer on/off */
@@ -90,13 +92,13 @@ void Set_Output(uint8_t on)
     }
     else
     {
-        LED_SetColor(0, 0, 0);
+        LED_SetColor(0, 0, 0);  /* all channels HIGH = all LEDs off */
         GPIO_ResetBits(BEEP_PORT, BEEP_PIN);
         g_output_on = 0;
     }
 }
 
-/* Debounced key scan; returns 1 only on a new press (active low) */
+/* Debounced key scan; returns 1 only on a new press (active HIGH) */
 uint8_t Key_Update(Key_TypeDef *k)
 {
     uint8_t raw = GPIO_ReadInputDataBit(k->port, k->pin) ? 1 : 0;
@@ -115,12 +117,12 @@ uint8_t Key_Update(Key_TypeDef *k)
     if (k->cnt == 5 && raw != k->stable)
     {
         k->stable = raw;
-        if (raw == 0) event = 1;
+        if (raw == 1) event = 1;
     }
     return event;
 }
 
-/* K1: start/stop the flashing sequence */
+/* KEY1: start/stop the flashing sequence */
 void K1_Toggle(void)
 {
     if (g_led_on)
@@ -138,7 +140,7 @@ void K1_Toggle(void)
     }
 }
 
-/* K2: enable/mute the buzzer */
+/* KEY2: enable/mute the buzzer */
 void K2_Toggle(void)
 {
     g_beep_on = !g_beep_on;
@@ -212,24 +214,24 @@ void HW_Init(void)
     RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOA | RCC_APB2Periph_GPIOB |
                            RCC_APB2Periph_GPIOC, ENABLE);
 
-    /* PA8: buzzer, push-pull output, initially off */
+    /* PA8: buzzer, push-pull output, initially off (LOW) */
     GPIO_InitStruct.GPIO_Pin = BEEP_PIN;
     GPIO_InitStruct.GPIO_Mode = GPIO_Mode_Out_PP;
     GPIO_InitStruct.GPIO_Speed = GPIO_Speed_50MHz;
     GPIO_Init(BEEP_PORT, &GPIO_InitStruct);
     GPIO_ResetBits(BEEP_PORT, BEEP_PIN);
 
-    /* PB0, PB1, PB5: RGB LED channels, initially off */
+    /* PB0, PB1, PB5: RGB LED, initially all off (HIGH for common anode) */
     GPIO_InitStruct.GPIO_Pin = R_PIN | G_PIN | B_PIN;
     GPIO_InitStruct.GPIO_Mode = GPIO_Mode_Out_PP;
     GPIO_InitStruct.GPIO_Speed = GPIO_Speed_50MHz;
     GPIO_Init(GPIOB, &GPIO_InitStruct);
-    GPIO_ResetBits(R_PORT, R_PIN);
-    GPIO_ResetBits(G_PORT, G_PIN);
-    GPIO_ResetBits(B_PORT, B_PIN);
+    GPIO_SetBits(R_PORT, R_PIN);
+    GPIO_SetBits(G_PORT, G_PIN);
+    GPIO_SetBits(B_PORT, B_PIN);
 
-    /* PC13 (K1), PA0 (K2): inputs with internal pull-up, active low */
-    GPIO_InitStruct.GPIO_Mode = GPIO_Mode_IPU;
+    /* PA0 (KEY1), PC13 (KEY2): inputs, pressed = HIGH */
+    GPIO_InitStruct.GPIO_Mode = GPIO_Mode_IPD;
     GPIO_InitStruct.GPIO_Speed = GPIO_Speed_50MHz;
     GPIO_InitStruct.GPIO_Pin = K1_PIN;
     GPIO_Init(K1_PORT, &GPIO_InitStruct);
