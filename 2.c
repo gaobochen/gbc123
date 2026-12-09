@@ -1,10 +1,15 @@
 #include "stm32f10x.h"
 
-/* RGB LED + buzzer: 7-step flashing demo
- * 1) R, G, B flash once each
- * 2) R+G, G+B, B+R flash once each
- * 3) R+G+B flash once (white)
- * Buzzers sounds together with every flash.
+/* RGB LED + buzzer with two keys (STM32F10x)
+ *
+ * K1 (PC13): press once to start the 7-step flashing sequence,
+ *            press again to turn all LEDs off and stop the sequence.
+ * K2 (PA0) : press once to enable the buzzer,
+ *            press again to mute it.
+ *
+ * Flashing order (unchanged):
+ *   R, G, B -> R+G, G+B, B+R -> R+G+B (white)
+ * Each step: on 200 ms, off 150 ms; white step stays on 1000 ms.
  *
  * Pin assignment (common-cathode RGB LED):
  *   Buzzer : PA8
@@ -23,6 +28,42 @@
 #define B_PIN     GPIO_Pin_5
 #define B_PORT    GPIOB
 
+#define K1_PIN    GPIO_Pin_13
+#define K1_PORT   GPIOC
+#define K2_PIN    GPIO_Pin_0
+#define K2_PORT   GPIOA
+
+typedef struct
+{
+    GPIO_TypeDef *port;
+    uint16_t pin;
+    uint8_t last_raw;
+    uint8_t stable;
+    uint8_t cnt;
+} Key_TypeDef;
+
+static Key_TypeDef K1 = {GPIOC, GPIO_Pin_13, 1, 1, 0};
+static Key_TypeDef K2 = {GPIOA, GPIO_Pin_0,  1, 1, 0};
+
+/* Red, Green, Blue, Yellow, Cyan, Magenta, White */
+static const uint8_t ColorTable[7][3] =
+{
+    {1, 0, 0},
+    {0, 1, 0},
+    {0, 0, 1},
+    {1, 1, 0},
+    {0, 1, 1},
+    {1, 0, 1},
+    {1, 1, 1}
+};
+
+static uint8_t g_led_on   = 0;   /* K1 state: sequence running or not */
+static uint8_t g_beep_on  = 0;   /* K2 state: buzzer enabled or not  */
+static uint8_t g_output_on = 0;  /* LED/buzzer currently driven on   */
+static uint8_t g_step     = 0;
+static uint8_t g_phase    = 0;   /* 0=on 200ms, 1=off 150ms, 2=white hold 1000ms */
+static uint16_t g_ms      = 0;
+
 void Delay_ms(uint32_t ms)
 {
     uint32_t i, j;
@@ -37,22 +78,139 @@ void LED_SetColor(uint8_t r, uint8_t g, uint8_t b)
     if (b) GPIO_SetBits(B_PORT, B_PIN); else GPIO_ResetBits(B_PORT, B_PIN);
 }
 
-/* Flash once: LED and buzzer on for 200 ms, then off for 150 ms */
-void Flash(uint8_t r, uint8_t g, uint8_t b)
+/* Turn the current LED color and (optionally) the buzzer on/off */
+void Set_Output(uint8_t on)
 {
-    LED_SetColor(r, g, b);
-    GPIO_SetBits(BEEP_PORT, BEEP_PIN);
-    Delay_ms(200);
-    LED_SetColor(0, 0, 0);
-    GPIO_ResetBits(BEEP_PORT, BEEP_PIN);
-    Delay_ms(150);
+    if (on)
+    {
+        LED_SetColor(ColorTable[g_step][0], ColorTable[g_step][1], ColorTable[g_step][2]);
+        if (g_beep_on) GPIO_SetBits(BEEP_PORT, BEEP_PIN);
+        else GPIO_ResetBits(BEEP_PORT, BEEP_PIN);
+        g_output_on = 1;
+    }
+    else
+    {
+        LED_SetColor(0, 0, 0);
+        GPIO_ResetBits(BEEP_PORT, BEEP_PIN);
+        g_output_on = 0;
+    }
+}
+
+/* Debounced key scan; returns 1 only on a new press (active low) */
+uint8_t Key_Update(Key_TypeDef *k)
+{
+    uint8_t raw = GPIO_ReadInputDataBit(k->port, k->pin) ? 1 : 0;
+    uint8_t event = 0;
+
+    if (raw == k->last_raw)
+    {
+        if (k->cnt < 5) k->cnt++;
+    }
+    else
+    {
+        k->last_raw = raw;
+        k->cnt = 0;
+    }
+
+    if (k->cnt == 5 && raw != k->stable)
+    {
+        k->stable = raw;
+        if (raw == 0) event = 1;
+    }
+    return event;
+}
+
+/* K1: start/stop the flashing sequence */
+void K1_Toggle(void)
+{
+    if (g_led_on)
+    {
+        g_led_on = 0;
+        Set_Output(0);
+    }
+    else
+    {
+        g_led_on = 1;
+        g_step = 0;
+        g_phase = 0;
+        g_ms = 0;
+        Set_Output(1);
+    }
+}
+
+/* K2: enable/mute the buzzer */
+void K2_Toggle(void)
+{
+    g_beep_on = !g_beep_on;
+    if (g_output_on)
+    {
+        if (g_beep_on) GPIO_SetBits(BEEP_PORT, BEEP_PIN);
+        else GPIO_ResetBits(BEEP_PORT, BEEP_PIN);
+    }
+    else
+    {
+        GPIO_ResetBits(BEEP_PORT, BEEP_PIN);
+    }
+}
+
+/* Called every 1 ms; non-blocking sequence driver */
+void Sequence_Tick(void)
+{
+    if (!g_led_on) return;
+
+    g_ms++;
+
+    switch (g_phase)
+    {
+    case 0:  /* LED on for 200 ms */
+        if (g_ms >= 200)
+        {
+            if (g_step == 6)
+            {
+                g_phase = 2;          /* keep white LED on */
+            }
+            else
+            {
+                Set_Output(0);
+                g_phase = 1;
+            }
+            g_ms = 0;
+        }
+        break;
+
+    case 1:  /* off for 150 ms, then next color */
+        if (g_ms >= 150)
+        {
+            g_step++;
+            if (g_step > 6) g_step = 0;
+            Set_Output(1);
+            g_phase = 0;
+            g_ms = 0;
+        }
+        break;
+
+    case 2:  /* white LED stays on for 1000 ms */
+        if (g_ms >= 1000)
+        {
+            Set_Output(0);
+            g_phase = 1;
+            g_ms = 0;
+        }
+        break;
+
+    default:
+        g_phase = 0;
+        g_ms = 0;
+        break;
+    }
 }
 
 void HW_Init(void)
 {
     GPIO_InitTypeDef GPIO_InitStruct;
 
-    RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOA | RCC_APB2Periph_GPIOB, ENABLE);
+    RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOA | RCC_APB2Periph_GPIOB |
+                           RCC_APB2Periph_GPIOC, ENABLE);
 
     /* PA8: buzzer, push-pull output, initially off */
     GPIO_InitStruct.GPIO_Pin = BEEP_PIN;
@@ -69,6 +227,14 @@ void HW_Init(void)
     GPIO_ResetBits(R_PORT, R_PIN);
     GPIO_ResetBits(G_PORT, G_PIN);
     GPIO_ResetBits(B_PORT, B_PIN);
+
+    /* PC13 (K1), PA0 (K2): inputs with internal pull-up, active low */
+    GPIO_InitStruct.GPIO_Mode = GPIO_Mode_IPU;
+    GPIO_InitStruct.GPIO_Speed = GPIO_Speed_50MHz;
+    GPIO_InitStruct.GPIO_Pin = K1_PIN;
+    GPIO_Init(K1_PORT, &GPIO_InitStruct);
+    GPIO_InitStruct.GPIO_Pin = K2_PIN;
+    GPIO_Init(K2_PORT, &GPIO_InitStruct);
 }
 
 int main(void)
@@ -77,19 +243,10 @@ int main(void)
 
     while (1)
     {
-        /* Single colors */
-        Flash(1, 0, 0);  /* Red   */
-        Flash(0, 1, 0);  /* Green */
-        Flash(0, 0, 1);  /* Blue  */
+        if (Key_Update(&K1)) K1_Toggle();
+        if (Key_Update(&K2)) K2_Toggle();
 
-        /* Two-color combinations */
-        Flash(1, 1, 0);  /* Red + Green = Yellow  */
-        Flash(0, 1, 1);  /* Green + Blue = Cyan   */
-        Flash(1, 0, 1);  /* Blue + Red = Magenta  */
-
-        /* All three colors = white */
-        Flash(1, 1, 1);
-
-        Delay_ms(1000);  /* Keep white light for 1 s, then repeat */
+        Sequence_Tick();
+        Delay_ms(1);   /* about 1 ms tick at 72 MHz */
     }
 }
