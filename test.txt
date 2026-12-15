@@ -1,2 +1,6 @@
+<<<<<<< HEAD
 1.hello world .2026-12-05
+=======
+1.hello world .2026-12-05
+>>>>>>> 40670050aaba7433f9ebf043959ec57bc2d2191a
 2.imun,tongliao,china
